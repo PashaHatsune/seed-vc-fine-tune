@@ -1,3 +1,74 @@
+# Seed-VC 44.1 kHz f0 — форк PashaHatsune (Colab · Gradio · русский вокал)
+
+Форк репозитория [`pufferFish-sz/seed-vc-fine-tune`](https://github.com/pufferFish-sz/seed-vc-fine-tune) (который сам является форком [`Plachtaa/seed-vc`](https://github.com/Plachtaa/seed-vc)). Модель — певческая **Seed-VC 44.1 kHz f0** (`configs/presets/config_dit_mel_seed_uvit_whisper_base_f0_44k.yml`, 200M), fine-tune под один голос/исполнителя.
+
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/PashaHatsune/seed-vc-fine-tune/blob/main/SeedVC_44k_RU_Finetune.ipynb)
+
+## Что добавлено в этот форк
+
+| Файл | Что это |
+|---|---|
+| **`SeedVC_44k_RU_Finetune.ipynb`** | Colab-ноутбук под T4: окружение Python 3.10, подготовка датасета, baseline, fine-tune 44k f0 (с продолжением после обрыва), A/B, Gradio UI |
+| **`gradio_app.py`** | Gradio-интерфейс под 44k f0: вкладки «Один трек» и «Батч (ZIP)», модель грузится один раз и кэшируется, `--share` для публичной ссылки |
+| **`prepare_dataset.py`** | Подготовка датасета: 44.1 кГц моно WAV, обрезка тишины, нарезка 1.5–15 сек по тихому месту, holdout, кэш |
+| **`requirements-colab.txt`** | Проверенные пины (Colab T4: torch 2.4.0 cu121, transformers 4.46.3, gradio 5.23.0, …) |
+| **`batch_convert_44k.py`** | CLI-батч: дефолты исправлены под любой датасет/каверы (`--auto-f0-adjust` выключен по умолчанию, без pufferFish-путей) |
+
+## Быстрый старт в Colab
+
+1. Открой ноутбук по бейджу выше (`Runtime → Change runtime type → T4 GPU`).
+2. Положи датасет **одного исполнителя** на Google Drive: папку с аудио в `MyDrive/SeedVC-RU/dataset_raw/` или один zip в `MyDrive/SeedVC-RU/`.
+3. Выполняй ячейки по порядку. Ноутбук сам клонирует этот репозиторий (`PashaHatsune/seed-vc-fine-tune`), поднимает venv Python 3.10 в `/content/seedvc_env`, пишет `runs/` и `checkpoints/` на Drive (`SeedVC-RU/`).
+4. `MAX_STEPS` — сколько шагов обучения сделать в текущем запуске (первый рабочий — 1500; после обрыва веса подхватываются с последнего чекпоинта).
+5. В конце — ячейка **Gradio UI**: публичная ссылка `*.gradio.live`, чекпоинт `runs/ru_svc_44k/ft_model.pth`.
+
+## Gradio UI (`gradio_app.py`)
+
+Из корня репозитория (в окружении из `requirements-colab.txt`):
+
+```bash
+python gradio_app.py \
+  --checkpoint runs/ru_svc_44k/ft_model.pth \
+  --config runs/ru_svc_44k/config_dit_mel_seed_uvit_whisper_base_f0_44k.yml \
+  --share
+```
+
+- **Один трек:** source (вокал/стем) + reference (10–30 сек целевого голоса) → WAV.
+- **Батч (ZIP):** несколько файлов-источников + один reference → ZIP с WAV.
+- Параметры: diffusion steps, CFG rate, length adjust, сдвиг тональности, `auto_f0_adjust` (по умолчанию выключен — для каверов правильно), fp16.
+- Без `--checkpoint/--config` грузится базовый pretrained 44k f0 чекпоинт; `--share` даёт публичную ссылку, `--port` по умолчанию 7860.
+- Модель загружается один раз при старте (прогрев) и переиспользуется между запросами.
+
+## Датасет и batch без Colab
+
+```bash
+# подготовка клипов (44.1k mono WAV, 1.5–15 c, holdout 12)
+python prepare_dataset.py --src /path/to/dataset_raw --work-dir /content/seedvc_work
+
+# batch-конвертация папки (44k f0; для каверов auto-f0-adjust выключен)
+python batch_convert_44k.py --source-dir /path/to/vocals --target ref.wav \
+  --checkpoint runs/ru_svc_44k/ft_model.pth \
+  --config runs/ru_svc_44k/config_dit_mel_seed_uvit_whisper_base_f0_44k.yml \
+  --out output/44k_batch
+```
+
+Обучение (44k f0):
+
+```bash
+python train.py --config configs/presets/config_dit_mel_seed_uvit_whisper_base_f0_44k.yml \
+  --dataset-dir /content/seedvc_work/dataset/train --run-name ru_svc_44k \
+  --batch-size 1 --max-steps 1500 --max-epochs 1000 --save-every 250 --num-workers 2
+```
+
+> В датасете должен быть **один исполнитель**: Seed-VC в fine-tune не разделяет спикеров.
+> Крики/гроулы/высокие ноты переносятся только если они есть в обучающих клипах.
+
+---
+
+Ниже — оригинальная документация форка pufferFish-sz (game-character fine-tuning, SECS-оценка) и upstream Seed-VC.
+
+---
+
 # Seed-VC for Game-Character Voice Conversion
 
 Fine-tuned [Seed-VC](https://github.com/Plachtaa/seed-vc) models and tooling for converting voice-over into specific game characters' voices: two full fine-tunes at 44.1 kHz, a character conversion GUI with batch mode, and an objective speaker-similarity evaluation toolkit.

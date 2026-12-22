@@ -50,3 +50,6 @@ rt_benchmark.py
 
 # logs from training / conversion runs
 *.log
+
+# jupyter/colab checkpoints
+.ipynb_checkpoints/

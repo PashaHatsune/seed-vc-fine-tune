@@ -4,10 +4,15 @@ Loads the model ONCE and converts every audio file in a source folder into the
 target voice, using the f0-conditioned inference path (matches inference.py with
 --f0-condition True). Writes 44.1 kHz WAVs. No ffmpeg needed.
 
-  python batch_convert_44k.py --source-dir "examples/source/翻车鱼3阶段" \
-      --target-dir data/sheep_angryman_test \
-      --checkpoint runs/sheep_angryman_44k_ft/ft_model.pth \
-      --config runs/sheep_angryman_44k_ft/config_dit_mel_seed_uvit_whisper_base_f0_44k.yml
+  python batch_convert_44k.py --source-dir /path/to/vocals \
+      --target /path/to/reference.wav \
+      --checkpoint runs/my_44k_ft/ft_model.pth \
+      --config runs/my_44k_ft/config_dit_mel_seed_uvit_whisper_base_f0_44k.yml \
+      --out output/44k_batch
+
+For covers keep --no-auto-f0-adjust (default) so the source melody is preserved;
+use --semi-tone-shift to transpose. Without --checkpoint the pretrained 44k f0
+model is used. --target-dir (a folder of clips) builds a concatenated reference.
 """
 import os
 os.environ['HF_HUB_CACHE'] = './checkpoints/hf_cache'
@@ -164,20 +169,25 @@ def main(args):
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("--source-dir", required=True)
-    p.add_argument("--target-dir", default=None, help="character folder -> concat reference prompt")
+    p.add_argument("--target-dir", default=None, help="folder of clips -> concatenated reference prompt")
     p.add_argument("--target", default=None, help="single reference clip (if not using --target-dir)")
-    p.add_argument("--checkpoint", default="runs/sheep_angryman_44k_ft/ft_model.pth")
-    p.add_argument("--config", default="runs/sheep_angryman_44k_ft/config_dit_mel_seed_uvit_whisper_base_f0_44k.yml")
-    p.add_argument("--out", default="output/sheep44k_batch")
+    p.add_argument("--checkpoint", default=None,
+                   help="fine-tuned checkpoint (default: pretrained 44k f0 model)")
+    p.add_argument("--config", default=None,
+                   help="config ...44k.yml matching --checkpoint")
+    p.add_argument("--out", default="output/44k_batch")
     p.add_argument("--diffusion-steps", type=int, default=30)
     p.add_argument("--length-adjust", type=float, default=1.0)
     p.add_argument("--inference-cfg-rate", type=float, default=0.7)
-    p.add_argument("--f0-condition", action="store_true", default=True)
-    p.add_argument("--auto-f0-adjust", action="store_true", default=True)
+    p.add_argument("--f0-condition", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--auto-f0-adjust", action=argparse.BooleanOptionalAction, default=False,
+                   help="shift source F0 to the reference median; keep OFF for covers (default)")
     p.add_argument("--semi-tone-shift", type=int, default=0)
     p.add_argument("--fp32", action="store_true")
     p.add_argument("--ref-dur", type=float, default=18.0)
     args = p.parse_args()
+    if bool(args.checkpoint) != bool(args.config):
+        p.error("--checkpoint and --config must be passed together")
     if not args.target_dir and not args.target:
-        args.target_dir = "data/sheep_angryman_test"
+        p.error("pass --target (reference clip) or --target-dir (reference folder)")
     main(args)
