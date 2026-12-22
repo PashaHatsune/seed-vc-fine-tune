@@ -1,18 +1,29 @@
 #!/usr/bin/env python3
-"""Gradio UI for Seed-VC 44.1 kHz f0 (singing voice conversion / covers).
+"""Gradio UI for Seed-VC 44.1 kHz f0: training + voice conversion (covers).
 
-Запускать из корня репозитория Seed-VC:
-    python gradio_app.py --checkpoint runs/<run>/ft_model.pth \
-        --config runs/<run>/config_dit_mel_seed_uvit_whisper_base_f0_44k.yml --share
+Запуск из корня репозитория:
+    # только конвертация (fine-tuned чекпоинт подхватывается автоматически, если есть)
+    python gradio_app.py --share
 
-Без --checkpoint/--config используется базовый pretrained 44k f0-чекпоинт.
-Модель грузится один раз и кэшируется между запросами (inference.load_models патчится).
+    # с вкладкой обучения (Colab: так делает ноутбук)
+    python gradio_app.py --train --run-name ru_svc_44k \
+        --drive-base /content/drive/MyDrive/SeedVC-RU \
+        --data-src /content/drive/MyDrive/SeedVC-RU/dataset_raw \
+        --work-dir /content/seedvc_work --share
+
+Вкладки:
+  * Обучение (если --train): датасет -> prepare_dataset.py, запуск train.py в фоне,
+    живой лог/статус (gr.Timer), остановка. При повторном «Обучить» продолжает
+    с самого свежего чекпоинта (ft_model.pth или DiT_epoch_*_step_*.pth).
+  * Один трек / Батч (ZIP): конвертация 44k f0 моделью; если в runs/<run_name>/
+    есть ft_model.pth + конфиг, используется он, иначе базовый pretrained 44k f0.
 """
 import argparse
 import glob
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -28,13 +39,24 @@ if HERE not in sys.path:
 import gradio as gr  # noqa: E402
 import inference  # noqa: E402
 
+CONFIG_NAME = "config_dit_mel_seed_uvit_whisper_base_f0_44k.yml"
+CONFIG_PATH = f"configs/presets/{CONFIG_NAME}"
+RUNS_DIR = os.path.join(HERE, "runs")
+
 CHECKPOINT = None
 CONFIG = None
+RUN_NAME = "ru_svc_44k"
+DRIVE_BASE = "/content/drive/MyDrive/SeedVC-RU"
+DATA_SRC = None
+WORK_DIR = "/content/seedvc_work"
+TRAIN_ENABLED = False
+
 OUTPUT_ROOT = tempfile.mkdtemp(prefix="seedvc_gradio_")
+_TRAIN_JOB = {"proc": None, "log_path": None, "logf": None, "started": 0.0, "returncode": None}
 
 # --------------------------------------------------------------------------
 # Кэш модели: inference.main() вызывает load_models(args) при каждом запросе,
-# поэтому подменяем load_models на кэширующую обёртку (модель грузится 1 раз).
+# подменяем load_models на кэширующую обёртку (модель грузится 1 раз на чекпоинт).
 # --------------------------------------------------------------------------
 _ORIG_LOAD_MODELS = inference.load_models
 _MODEL_CACHE = {}
@@ -52,6 +74,39 @@ def _cached_load_models(args):
 inference.load_models = _cached_load_models
 
 
+def _finetuned_paths():
+    run_dir = os.path.join(RUNS_DIR, RUN_NAME)
+    ckpt = os.path.join(run_dir, "ft_model.pth")
+    cfg = os.path.join(run_dir, CONFIG_NAME)
+    if os.path.isfile(ckpt) and os.path.isfile(cfg):
+        return ckpt, cfg
+    return None, None
+
+
+def _resolve_model(checkpoint=None, config=None):
+    """Явный чекпоинт (аргументы/CLI) > auto fine-tuned из runs/<RUN_NAME> > pretrained 44k f0."""
+    if checkpoint or config:
+        if not (checkpoint and config):
+            raise ValueError("Нужно указать и checkpoint, и config")
+        return checkpoint, config
+    if CHECKPOINT and CONFIG:
+        return CHECKPOINT, CONFIG
+    ft = _finetuned_paths()
+    if ft[0]:
+        return ft
+    return None, None
+
+
+def _model_label():
+    ckpt, _ = _resolve_model()
+    if ckpt:
+        return f"**Модель:** `{ckpt}`"
+    return "**Модель:** базовая pretrained 44k f0 (fine-tuned пока нет)"
+
+
+# --------------------------------------------------------------------------
+# Конвертация
+# --------------------------------------------------------------------------
 def _make_args(source, target, out_dir, diffusion_steps, length_adjust, inference_cfg_rate,
                auto_f0_adjust, semi_tone_shift, fp16, checkpoint, config):
     return SimpleNamespace(
@@ -78,12 +133,7 @@ def convert_one(source, target, diffusion_steps=40, length_adjust=1.0,
         raise ValueError("Не найден source-файл")
     if not target or not os.path.isfile(target):
         raise ValueError("Не найден reference-файл")
-    checkpoint = checkpoint or CHECKPOINT or None
-    config = config or CONFIG or None
-    if checkpoint and not config:
-        raise ValueError("Нужно указать и checkpoint, и config")
-    if config and not checkpoint:
-        raise ValueError("Нужно указать и checkpoint, и config")
+    checkpoint, config = _resolve_model(checkpoint, config)
     if out_dir is None:
         out_dir = tempfile.mkdtemp(prefix="one_", dir=OUTPUT_ROOT)
     os.makedirs(out_dir, exist_ok=True)
@@ -120,9 +170,6 @@ def _safe_stem(path):
     return stem[:60]
 
 
-# --------------------------------------------------------------------------
-# Callbacks Gradio
-# --------------------------------------------------------------------------
 def ui_convert(source, target, diffusion_steps, length_adjust, cfg_rate,
                auto_f0_adjust, semitones, fp16, progress=gr.Progress()):
     if not source:
@@ -183,10 +230,154 @@ def ui_batch(files, target, diffusion_steps, length_adjust, cfg_rate,
 
 
 # --------------------------------------------------------------------------
+# Обучение
+# --------------------------------------------------------------------------
+def _run_prepare(data_src, holdout_count, max_clip_sec, min_clip_sec, force_prep=False):
+    cmd = [sys.executable, os.path.join(HERE, "prepare_dataset.py"),
+           "--src", os.path.expanduser(str(data_src)),
+           "--work-dir", WORK_DIR,
+           "--holdout-count", str(int(holdout_count)),
+           "--max-clip-sec", str(float(max_clip_sec)),
+           "--min-clip-sec", str(float(min_clip_sec))]
+    if DRIVE_BASE:
+        cmd += ["--drive-base", os.path.expanduser(DRIVE_BASE)]
+    if force_prep:
+        cmd.append("--force")
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "utf-8"
+    try:
+        r = subprocess.run(cmd, cwd=HERE, text=True, capture_output=True, env=env)
+        out = (r.stdout or "") + (("\n" + r.stderr) if r.stderr else "")
+        return r.returncode == 0, out.strip()
+    except Exception as e:
+        return False, f"{type(e).__name__}: {e}"
+
+
+def _latest_checkpoint(run_dir):
+    cands = glob.glob(os.path.join(run_dir, "DiT_epoch_*_step_*.pth"))
+    ft = os.path.join(run_dir, "ft_model.pth")
+    if os.path.isfile(ft):
+        cands.append(ft)
+    return max(cands, key=os.path.getmtime) if cands else None
+
+
+def _log_tail(path, lines=40, max_chars=6000):
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            data = f.readlines()
+        return "".join(data[-lines:])[-max_chars:]
+    except Exception:
+        return ""
+
+
+def _job_running():
+    proc = _TRAIN_JOB.get("proc")
+    return proc is not None and proc.poll() is None
+
+
+def ui_prepare(data_src, holdout_count, max_clip_sec, min_clip_sec, force_prep, progress=gr.Progress()):
+    data_src = (data_src or DATA_SRC or "").strip()
+    if not data_src:
+        return "Укажи папку с датасетом (или zip)."
+    progress(0.05, desc="Готовлю датасет...")
+    ok, out = _run_prepare(data_src, holdout_count, max_clip_sec, min_clip_sec, bool(force_prep))
+    progress(1.0, desc="Готово")
+    return ("✅ Датасет готов\n" if ok else "❌ Ошибка подготовки\n") + (out[-4000:] if out else "")
+
+
+def start_training(data_src, steps, batch_size, save_every, num_workers,
+                   holdout_count, max_clip_sec, min_clip_sec, force_prep,
+                   progress=gr.Progress()):
+    if _job_running():
+        return "Обучение уже идёт — дождись или нажми «Остановить»."
+    data_src = (data_src or DATA_SRC or "").strip()
+    if not data_src:
+        return "Укажи папку с датасетом (или zip)."
+
+    # 1) Датасет (prepare_dataset.py сам отдаёт кэш, если параметры совпали)
+    progress(0.02, desc="Проверяю/готовлю датасет...")
+    ok, out = _run_prepare(data_src, holdout_count, max_clip_sec, min_clip_sec, bool(force_prep))
+    if not ok:
+        return "Ошибка подготовки датасета:\n" + out[-3500:]
+    train_dir = os.path.join(WORK_DIR, "dataset", "train")
+    if not glob.glob(os.path.join(train_dir, "*.wav")):
+        return "Нет train-клипов после подготовки:\n" + out[-2500:]
+
+    # 2) train.py в фоне: стандартный вывод пишется в runs/<RUN_NAME>/train.log
+    run_dir = os.path.join(RUNS_DIR, RUN_NAME)
+    os.makedirs(run_dir, exist_ok=True)
+    start_ckpt = _latest_checkpoint(run_dir)
+    cmd = [sys.executable, "train.py",
+           "--config", CONFIG_PATH,
+           "--dataset-dir", train_dir,
+           "--run-name", RUN_NAME,
+           "--batch-size", str(int(batch_size)),
+           "--max-steps", str(int(steps)),
+           "--max-epochs", "1000",
+           "--save-every", str(int(save_every)),
+           "--num-workers", str(int(num_workers))]
+    if start_ckpt:
+        cmd += ["--pretrained-ckpt", start_ckpt]
+
+    log_path = os.path.join(run_dir, "train.log")
+    logf = open(log_path, "w", encoding="utf-8", errors="replace", buffering=1)
+    logf.write("$ " + " ".join(cmd) + "\n\n")
+    logf.flush()
+    env = os.environ.copy()
+    env["PYTHONUNBUFFERED"] = "1"
+    proc = subprocess.Popen(cmd, cwd=HERE, stdout=logf, stderr=subprocess.STDOUT, env=env)
+    _TRAIN_JOB.update(proc=proc, log_path=log_path, logf=logf,
+                      started=time.time(), returncode=None)
+    return ("🚀 Обучение запущено: " + str(int(steps)) + " шагов, batch " + str(int(batch_size)) + "\n"
+            + ("Продолжаю с чекпоинта: " + start_ckpt + "\n" if start_ckpt
+               else "Старт с базовой pretrained-модели.\n")
+            + "Статус и лог обновляются ниже каждые 2 сек.")
+
+
+def stop_training():
+    proc = _TRAIN_JOB.get("proc")
+    if proc is None or proc.poll() is not None:
+        return "Обучение сейчас не идёт."
+    proc.terminate()
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+    return "⏹ Остановлено. Сохранённые чекпоинты остались на Drive; «Обучить» продолжит с последнего."
+
+
+def _poll_training():
+    """Вызывается gr.Timer каждые 2 сек."""
+    job = _TRAIN_JOB
+    proc = job.get("proc")
+    if proc is None:
+        status = "Обучение ещё не запускалось."
+    else:
+        rc = proc.poll()
+        if rc is None:
+            status = f"⏳ Обучение идёт... {(time.time() - job['started']) / 60:.1f} мин"
+        else:
+            if job.get("returncode") is None:
+                job["returncode"] = rc
+                try:
+                    if job.get("logf"):
+                        job["logf"].close()
+                except Exception:
+                    pass
+                job["logf"] = None
+            if rc == 0:
+                ft = os.path.join(RUNS_DIR, RUN_NAME, "ft_model.pth")
+                status = ("✅ Обучение завершено. Модель: " + ft) if os.path.isfile(ft) \
+                    else "✅ Обучение завершено (код 0)."
+            else:
+                status = f"❌ Обучение остановлено/ошибка (код {rc})."
+    return status, _log_tail(job.get("log_path")), _model_label()
+
+
+# --------------------------------------------------------------------------
 # UI
 # --------------------------------------------------------------------------
 def _common_params():
-    """Общие контролы для вкладок (создаются внутри текущей вкладки/строки)."""
     with gr.Row():
         steps = gr.Slider(10, 100, value=40, step=1,
                           label="Diffusion steps (40–50 — качество, 20–30 — быстрее)")
@@ -200,18 +391,54 @@ def _common_params():
 
 
 def build_ui():
-    model_label = CHECKPOINT or "pretrained 44k f0 (скачается с Hugging Face при старте)"
-    with gr.Blocks(title="Seed-VC 44k f0 — каверы") as demo:
-        gr.Markdown(
-            "## 🎤 Seed-VC 44.1 kHz f0 — певческая конверсия\n"
-            f"**Модель:** `{model_label}`\n\n"
-            "- **Source** — вокал/стем песни, который конвертируем.\n"
-            "- **Reference** — 10–30 сек чистого голоса-цели.\n"
-            "- Для каверов `auto_f0_adjust` — **выключен** (мелодия остаётся из source).\n"
-            "- `semi_tone_shift` — сдвиг тональности всего результата."
-        )
+    with gr.Blocks(title="Seed-VC 44k f0 — обучение и каверы") as demo:
+        gr.Markdown("## 🎤 Seed-VC 44.1 kHz f0 — обучение и каверы")
+        model_box = gr.Markdown(_model_label())
         with gr.Tabs():
-            with gr.Tab("Один трек"):
+            if TRAIN_ENABLED:
+                with gr.Tab("🎓 Обучение"):
+                    gr.Markdown(
+                        "1. Укажи папку с датасетом (или zip) — один исполнитель, сухие вокалы.\n"
+                        "2. Нажми **🚀 Обучить**: датасет подготовится сам, обучение пойдёт в фоне.\n"
+                        "3. Повторное нажатие **🚀 Обучить** добавляет ещё `Шаги` от последнего чекпоинта.\n"
+                        "4. Когда обучение закончится — открой вкладку «Один трек» или «Батч (ZIP)»."
+                    )
+                    data_box = gr.Textbox(label="Датасет: папка с аудио или zip",
+                                          value=(DATA_SRC or ""),
+                                          placeholder="/content/drive/MyDrive/SeedVC-RU/dataset_raw")
+                    with gr.Row():
+                        train_btn = gr.Button("🚀 Обучить", variant="primary")
+                        stop_btn = gr.Button("⏹ Остановить")
+                    with gr.Accordion("Доп. настройки", open=False):
+                        steps = gr.Number(value=1500, precision=0,
+                                          label="Шаги обучения в этом запуске (1500 — первый рабочий запуск)")
+                        batch_size = gr.Dropdown([1, 2], value=1, label="Batch size (T4 — 1)")
+                        save_every = gr.Number(value=250, precision=0,
+                                               label="Сохранять чекпоинт каждые N шагов")
+                        num_workers = gr.Number(value=2, precision=0, label="DataLoader workers")
+                        holdout = gr.Number(value=12, precision=0, label="Holdout клипов (для проверки)")
+                        max_clip = gr.Number(value=15.0, label="Макс. длина клипа, сек")
+                        min_clip = gr.Number(value=1.5, label="Мин. длина клипа, сек")
+                        force_prep = gr.Checkbox(value=False, label="Пересобрать датасет заново")
+                        prep_btn = gr.Button("📦 Только подготовить датасет")
+                    train_status = gr.Textbox(label="Статус", lines=3, interactive=False)
+                    train_log = gr.Textbox(label="Лог обучения (обновляется каждые 2 сек)",
+                                           lines=16, interactive=False, autoscroll=True)
+
+                    train_btn.click(
+                        start_training,
+                        inputs=[data_box, steps, batch_size, save_every, num_workers,
+                                holdout, max_clip, min_clip, force_prep],
+                        outputs=[train_status],
+                    )
+                    stop_btn.click(stop_training, outputs=[train_status])
+                    prep_btn.click(
+                        ui_prepare,
+                        inputs=[data_box, holdout, max_clip, min_clip, force_prep],
+                        outputs=[train_status],
+                    )
+
+            with gr.Tab("🎤 Один трек"):
                 with gr.Row():
                     with gr.Column():
                         src = gr.Audio(type="filepath", label="Source — вокал / стем")
@@ -228,8 +455,8 @@ def build_ui():
                     outputs=[out1, status1],
                 )
 
-            with gr.Tab("Батч (ZIP)"):
-                gr.Markdown("Загрузи несколько вокалов и один reference — получишь ZIP с WAV-файлами.")
+            with gr.Tab("🎵 Батч (ZIP)"):
+                gr.Markdown("Несколько вокалов + один reference → ZIP с WAV-файлами.")
                 files = gr.File(label="Файлы-источники", file_count="multiple", type="filepath")
                 ref2 = gr.Audio(type="filepath", label="Reference — голос-цель (10–30 сек)")
                 p2 = _common_params()
@@ -242,22 +469,28 @@ def build_ui():
                             p2["auto"], p2["semis"], p2["fp16"]],
                     outputs=[out2, status2],
                 )
-        gr.Markdown(
-            "Первый запрос после старта может быть медленнее (модель уже прогрета при запуске). "
-            "Очередь: 1 запрос за раз."
-        )
+
+        if TRAIN_ENABLED:
+            timer = gr.Timer(2.0)
+            timer.tick(_poll_training, outputs=[train_status, train_log, model_box])
     return demo
 
 
 def main():
-    global CHECKPOINT, CONFIG
-    parser = argparse.ArgumentParser(description="Gradio UI for Seed-VC 44k f0")
-    parser.add_argument("--checkpoint", type=str, default=None, help="ft_model.pth (иначе pretrained 44k f0)")
-    parser.add_argument("--config", type=str, default=None, help="config_..._44k.yml к чекпоинту")
+    global CHECKPOINT, CONFIG, RUN_NAME, DRIVE_BASE, DATA_SRC, WORK_DIR, TRAIN_ENABLED
+    parser = argparse.ArgumentParser(description="Gradio UI for Seed-VC 44k f0: training + covers")
+    parser.add_argument("--checkpoint", type=str, default=None, help="explicit ft_model.pth (overrides auto)")
+    parser.add_argument("--config", type=str, default=None, help="config ...44k.yml for --checkpoint")
+    parser.add_argument("--train", action="store_true", help="enable Training tab")
+    parser.add_argument("--run-name", type=str, default="ru_svc_44k")
+    parser.add_argument("--drive-base", type=str, default="/content/drive/MyDrive/SeedVC-RU")
+    parser.add_argument("--data-src", type=str, default=None,
+                        help="default dataset folder/zip (default: <drive-base>/dataset_raw)")
+    parser.add_argument("--work-dir", type=str, default="/content/seedvc_work")
     parser.add_argument("--port", type=int, default=7860)
     parser.add_argument("--host", type=str, default="0.0.0.0")
-    parser.add_argument("--share", action="store_true", help="публичная ссылка gradio.live")
-    parser.add_argument("--no-warmup", action="store_true", help="не грузить модель до запуска UI")
+    parser.add_argument("--share", action="store_true", help="public gradio.live link")
+    parser.add_argument("--no-warmup", action="store_true", help="do not preload the model before launch")
     args = parser.parse_args()
 
     if bool(args.checkpoint) != bool(args.config):
@@ -267,10 +500,16 @@ def main():
     if args.config and not os.path.isfile(args.config):
         parser.error(f"config не найден: {args.config}")
     CHECKPOINT, CONFIG = args.checkpoint, args.config
+    RUN_NAME = args.run_name
+    WORK_DIR = os.path.expanduser(args.work_dir)
+    DRIVE_BASE = os.path.expanduser(args.drive_base) if args.drive_base else None
+    DATA_SRC = os.path.expanduser(args.data_src) if args.data_src else (
+        os.path.join(DRIVE_BASE, "dataset_raw") if DRIVE_BASE else "")
+    TRAIN_ENABLED = bool(args.train)
 
-    # Прогрев: сразу грузим модель (и качаем чекпоинты), чтобы ошибки были видны до открытия UI
     if not args.no_warmup:
-        warm = SimpleNamespace(checkpoint=CHECKPOINT, config=CONFIG, f0_condition=True, fp16=True)
+        ckpt, cfg = _resolve_model()
+        warm = SimpleNamespace(checkpoint=ckpt, config=cfg, f0_condition=True, fp16=True)
         _cached_load_models(warm)
 
     demo = build_ui()

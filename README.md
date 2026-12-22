@@ -8,36 +8,41 @@
 
 | Файл | Что это |
 |---|---|
-| **`SeedVC_44k_RU_Finetune.ipynb`** | Colab-ноутбук под T4: окружение Python 3.10, подготовка датасета, baseline, fine-tune 44k f0 (с продолжением после обрыва), A/B, Gradio UI |
-| **`gradio_app.py`** | Gradio-интерфейс под 44k f0: вкладки «Один трек» и «Батч (ZIP)», модель грузится один раз и кэшируется, `--share` для публичной ссылки |
+| **`SeedVC_44k_RU_Finetune.ipynb`** | Colab-ноутбук из **2 ячеек**: «1. Установка» и «2. Градио». В Gradio — вкладка «🎓 Обучение» + конвертация |
+| **`gradio_app.py`** | Gradio UI: обучение (подготовка датасета, запуск/продолжение `train.py`, лог, стоп) + «Один трек» + «Батч (ZIP)». Модель грузится 1 раз и кэшируется; fine-tuned `ft_model.pth` подхватывается автоматически |
 | **`prepare_dataset.py`** | Подготовка датасета: 44.1 кГц моно WAV, обрезка тишины, нарезка 1.5–15 сек по тихому месту, holdout, кэш |
 | **`requirements-colab.txt`** | Проверенные пины (Colab T4: torch 2.4.0 cu121, transformers 4.46.3, gradio 5.23.0, …) |
-| **`batch_convert_44k.py`** | CLI-батч: дефолты исправлены под любой датасет/каверы (`--auto-f0-adjust` выключен по умолчанию, без pufferFish-путей) |
+| **`batch_convert_44k.py`** | CLI-батч: дефолты под любой датасет/каверы (`--auto-f0-adjust` выключен по умолчанию, без pufferFish-путей) |
 
-## Быстрый старт в Colab
+## Быстрый старт в Colab (2 ячейки)
 
 1. Открой ноутбук по бейджу выше (`Runtime → Change runtime type → T4 GPU`).
 2. Положи датасет **одного исполнителя** на Google Drive: папку с аудио в `MyDrive/SeedVC-RU/dataset_raw/` или один zip в `MyDrive/SeedVC-RU/`.
-3. Выполняй ячейки по порядку. Ноутбук сам клонирует этот репозиторий (`PashaHatsune/seed-vc-fine-tune`), поднимает venv Python 3.10 в `/content/seedvc_env`, пишет `runs/` и `checkpoints/` на Drive (`SeedVC-RU/`).
-4. `MAX_STEPS` — сколько шагов обучения сделать в текущем запуске (первый рабочий — 1500; после обрыва веса подхватываются с последнего чекпоинта).
-5. В конце — ячейка **Gradio UI**: публичная ссылка `*.gradio.live`, чекпоинт `runs/ru_svc_44k/ft_model.pth`.
+3. Выполни ячейку **«1. Установка»** (~5–10 мин): venv Python 3.10, пины из `requirements-colab.txt`, клон этого репо, `runs/` и `checkpoints/` на Drive.
+4. Выполни ячейку **«2. Градио»** — запустится интерфейс, в выводе появится публичная ссылка `*.gradio.live`.
+5. В Gradio:
+   - **🎓 Обучение** — путь к датасету уже подставлен; нажми **🚀 Обучить**. По умолчанию 1500 шагов; повторное нажатие добавляет ещё 1500 от последнего чекпоинта (`ft_model.pth` или `DiT_epoch_*_step_*.pth`). Статус и лог обновляются каждые 2 секунды, есть «⏹ Остановить» и доп. настройки (batch, save every, holdout, длина клипов).
+   - **🎤 Один трек** / **🎵 Батч (ZIP)** — конвертация; после обучения fine-tuned модель подхватывается автоматически, без перезапуска.
+
+После обрыва сессии: снова ячейку **1**, затем **2** — обучение продолжится с чекпоинта на Drive (потеряются только шаги после последнего сохранения, ≤ `save_every`).
 
 ## Gradio UI (`gradio_app.py`)
 
-Из корня репозитория (в окружении из `requirements-colab.txt`):
-
 ```bash
-python gradio_app.py \
-  --checkpoint runs/ru_svc_44k/ft_model.pth \
-  --config runs/ru_svc_44k/config_dit_mel_seed_uvit_whisper_base_f0_44k.yml \
-  --share
+# как запускает ноутбук (обучение + конвертация)
+python gradio_app.py --train --share --run-name ru_svc_44k \
+  --drive-base /content/drive/MyDrive/SeedVC-RU \
+  --data-src /content/drive/MyDrive/SeedVC-RU/dataset_raw \
+  --work-dir /content/seedvc_work
+
+# только конвертация (fine-tuned чекпоинт из runs/<run-name>/ подхватится сам, если есть)
+python gradio_app.py --share
 ```
 
-- **Один трек:** source (вокал/стем) + reference (10–30 сек целевого голоса) → WAV.
-- **Батч (ZIP):** несколько файлов-источников + один reference → ZIP с WAV.
-- Параметры: diffusion steps, CFG rate, length adjust, сдвиг тональности, `auto_f0_adjust` (по умолчанию выключен — для каверов правильно), fp16.
-- Без `--checkpoint/--config` грузится базовый pretrained 44k f0 чекпоинт; `--share` даёт публичную ссылку, `--port` по умолчанию 7860.
-- Модель загружается один раз при старте (прогрев) и переиспользуется между запросами.
+- `--train` включает вкладку «🎓 Обучение»; `--run-name`, `--drive-base`, `--data-src`, `--work-dir` задают пути.
+- Явный `--checkpoint` + `--config` переопределяет авто-выбор модели; без них берётся `runs/<run-name>/ft_model.pth` + конфиг из той же папки, иначе базовый pretrained 44k f0.
+- Параметры конвертации: diffusion steps, CFG rate, length adjust, сдвиг тональности, `auto_f0_adjust` (по умолчанию выключен — для каверов правильно), fp16. Модель загружается один раз при старте (прогрев) и переиспользуется.
+- Вкладка «Обучение» работает с `prepare_dataset.py` и `train.py` этого репозитория; датасет — один исполнитель.
 
 ## Датасет и batch без Colab
 
@@ -52,7 +57,7 @@ python batch_convert_44k.py --source-dir /path/to/vocals --target ref.wav \
   --out output/44k_batch
 ```
 
-Обучение (44k f0):
+Обучение (44k f0) вручную:
 
 ```bash
 python train.py --config configs/presets/config_dit_mel_seed_uvit_whisper_base_f0_44k.yml \
