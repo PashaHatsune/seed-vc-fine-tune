@@ -26,6 +26,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
 import zipfile
@@ -36,6 +37,7 @@ os.chdir(HERE)
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
+os.environ.setdefault("GRADIO_ANALYTICS_ENABLED", "False")
 import gradio as gr  # noqa: E402
 import inference  # noqa: E402
 
@@ -60,14 +62,18 @@ _TRAIN_JOB = {"proc": None, "log_path": None, "logf": None, "started": 0.0, "ret
 # --------------------------------------------------------------------------
 _ORIG_LOAD_MODELS = inference.load_models
 _MODEL_CACHE = {}
+_LOAD_LOCK = threading.Lock()
 
 
 def _cached_load_models(args):
     key = (args.checkpoint, args.config, bool(args.f0_condition), bool(args.fp16))
     inference.fp16 = bool(args.fp16)  # inference.main() читает глобал fp16
     if key not in _MODEL_CACHE:
-        print("[gradio_app] loading model:", key, flush=True)
-        _MODEL_CACHE[key] = _ORIG_LOAD_MODELS(args)
+        with _LOAD_LOCK:
+            if key not in _MODEL_CACHE:
+                print("[gradio_app] loading model:", key, flush=True)
+                _MODEL_CACHE[key] = _ORIG_LOAD_MODELS(args)
+                print("[gradio_app] model ready:", key, flush=True)
     return _MODEL_CACHE[key]
 
 
@@ -507,14 +513,40 @@ def main():
         os.path.join(DRIVE_BASE, "dataset_raw") if DRIVE_BASE else "")
     TRAIN_ENABLED = bool(args.train)
 
-    if not args.no_warmup:
-        ckpt, cfg = _resolve_model()
-        warm = SimpleNamespace(checkpoint=ckpt, config=cfg, f0_condition=True, fp16=True)
-        _cached_load_models(warm)
-
+    # 1) Сначала поднимаем сервер (мгновенно), потом в фоне греем модель.
+    #    Раньше прогрев шёл ДО launch: скачивание чекпоинтов/загрузка модели могли
+    #    висеть минутами, и ссылка на Gradio не появлялась вовсе.
     demo = build_ui()
     demo.queue(default_concurrency_limit=1)
-    demo.launch(server_name=args.host, server_port=args.port, share=args.share)
+    demo.launch(server_name=args.host, server_port=args.port, share=args.share,
+                prevent_thread_lock=True, inbrowser=False, quiet=False)
+
+    print("", flush=True)
+    print("=" * 64, flush=True)
+    print("ЛОКАЛЬНЫЙ URL:", demo.local_url, flush=True)
+    if demo.share_url:
+        print("ПУБЛИЧНЫЙ URL (gradio.live):", demo.share_url, flush=True)
+    print("=" * 64, flush=True)
+
+    if not args.no_warmup:
+        ckpt, cfg = _resolve_model()
+
+        def _warmup():
+            try:
+                warm = SimpleNamespace(checkpoint=ckpt, config=cfg, f0_condition=True, fp16=True)
+                _cached_load_models(warm)
+            except Exception:
+                traceback.print_exc()
+
+        threading.Thread(target=_warmup, name="model-warmup", daemon=True).start()
+        print("[gradio_app] модель грузится в фоне; интерфейс уже доступен.", flush=True)
+
+    # Держим процесс живым, пока работает сервер / ячейка (Gradio работает в фоновом потоке)
+    try:
+        while True:
+            time.sleep(1)
+    except KeyboardInterrupt:
+        print("[gradio_app] остановлено.", flush=True)
 
 
 if __name__ == "__main__":
