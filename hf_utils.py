@@ -34,7 +34,8 @@ def _looks_valid(path):
     except zipfile.BadZipFile:
         try:
             with open(path, "rb") as f:
-                return f.read(1) == b"\x80"  # legacy torch.save pickle
+                head = f.read(2)
+            return head[:1] == b"\x80" and size > 1024  # legacy torch.save pickle
         except Exception:
             return False
     except Exception:
@@ -45,6 +46,7 @@ def _download_checked(repo_id, filename, cache_dir):
     path = hf_hub_download(repo_id=repo_id, filename=filename, cache_dir=cache_dir)
     if _looks_valid(path):
         return path
+    print(f"Кэш повреждён, качаю заново: {filename} ({repo_id})", flush=True)
     # Битый/обрезанный кэш: удаляем симлинк из snapshots и сам блоб, качаем заново.
     real = os.path.realpath(path)
     for p in {path, real}:
