@@ -61,7 +61,7 @@ class FT_Dataset(torch.utils.data.Dataset):
             print(f"Audio {wav_path} is too short or too long, skipping")
             return self.__getitem__(random.randint(0, len(self)))
         if orig_sr != self.sr:
-            speech = librosa.resample(speech, orig_sr, self.sr)
+            speech = librosa.resample(speech, orig_sr=orig_sr, target_sr=self.sr)
 
         wave = torch.from_numpy(speech).float().unsqueeze(0)
         mel = to_mel_fn(wave, self.mel_fn_args).squeeze(0)

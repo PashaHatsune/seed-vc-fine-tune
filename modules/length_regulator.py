@@ -4,7 +4,10 @@ import torch.nn as nn
 from torch.nn import functional as F
 from modules.commons import sequence_mask
 import numpy as np
-from dac.nn.quantize import VectorQuantize
+try:
+    from dac.nn.quantize import VectorQuantize
+except Exception:  # descript-audio-codec not installed (not needed unless vector_quantize: true)
+    VectorQuantize = None
 
 # f0_bin = 256
 f0_max = 1100.0
@@ -85,6 +88,8 @@ class InterpolateRegulator(nn.Module):
         if not is_discrete:
             self.content_in_proj = nn.Linear(in_channels, channels)
             if vector_quantize:
+                if VectorQuantize is None:
+                    raise ImportError("vector_quantize: true требует descript-audio-codec (dac). pip install descript-audio-codec")
                 self.vq = VectorQuantize(channels, codebook_size, 8)
 
     def forward(self, x, ylens=None, n_quantizers=None, f0=None):
